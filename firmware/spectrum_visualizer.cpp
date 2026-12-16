@@ -29,6 +29,9 @@
 // GLOBAL OPTIONS
 // ============================================================
 
+// Set to false for full brightness at all times, including Wi-Fi setup.
+const bool ENABLE_DISPLAY_DIMMING = true;
+
 // Set to false to completely bypass dynamic compression.
 const bool ENABLE_DYNAMIC_COMPRESSION =
   true;
@@ -277,8 +280,12 @@ uint32_t lowSignalStartMs =
   0;
 
 
-uint32_t audioReturnStartMs =
-  0;
+const float CLOCK_EXIT_MIN_HEIGHT = 3.0f;
+// A normal hop takes 12.8 ms. Reject stalls beyond about three hops.
+const uint32_t CLOCK_EXIT_MAX_GAP_MS = 40;
+uint32_t audioReturnStartMs = 0;
+uint32_t lastAudioFrameMs = 0;
+uint32_t confirmedSamples = 0;
 
 
 int lastClockMinute =
@@ -483,8 +490,8 @@ const uint8_t MATRIX_BRIGHTNESS_LIGHT =
 uint8_t matrixBrightness =
   MATRIX_BRIGHTNESS_LIGHT;
 
-// 20% of the panel's 0-255 brightness range.
-const uint8_t WIFI_CONNECTION_BRIGHTNESS = 51;
+// Use 20% brightness during setup when dimming is enabled.
+const uint8_t WIFI_CONNECTION_BRIGHTNESS = ENABLE_DISPLAY_DIMMING ? 51 : MATRIX_BRIGHTNESS_LIGHT;
 bool wifiConnectionBrightnessActive = false;
 
 
@@ -2873,6 +2880,15 @@ void adcFatal(
 // ADC DMA SETUP
 // ============================================================
 
+// Dropped DMA frames break continuity even if the next read succeeds.
+std::atomic<bool> adcOverflow{false};
+
+bool IRAM_ATTR onAdcOverflow(adc_continuous_handle_t, const adc_continuous_evt_data_t *, void *)
+{
+  adcOverflow.store(true, std::memory_order_relaxed);
+  return false;
+}
+
 void setupADC_DMA()
 {
   esp_err_t err =
@@ -3013,6 +3029,11 @@ void setupADC_DMA()
     );
   }
 
+
+  adc_continuous_evt_cbs_t callbacks = {};
+  callbacks.on_pool_ovf = onAdcOverflow;
+  err = adc_continuous_register_event_callbacks(adcHandle, &callbacks, nullptr);
+  if (err != ESP_OK) adcFatal("adc_continuous_register_event_callbacks", err);
 
   err =
     adc_continuous_start(
@@ -4801,6 +4822,8 @@ bool isLocationNight(time_t utcNow, const struct tm &utcTime)
 // Both the clock and spectrum follow the same sunset/sunrise brightness schedule.
 void updateScheduledBrightness(bool force = false)
 {
+  if (!ENABLE_DISPLAY_DIMMING) return;
+
   static uint32_t lastCheckMs = 0;
   static uint8_t scheduledBrightness = MATRIX_BRIGHTNESS_LIGHT;
   const uint32_t now = millis();
@@ -4990,17 +5013,32 @@ void leaveClockMode()
 // UPDATE DISPLAY MODE
 // ============================================================
 
-// Match drawSpectrum's rounding: 0.5 pixels becomes one visible bar pixel.
-bool spectrumHasVisibleBars()
+// Apply the stricter threshold before rounding only when leaving the clock.
+bool spectrumHasBarAtLeast(float minimumHeight)
 {
   for (int band = 0; band < NUM_BANDS; ++band)
   {
-    if (bandLevel[band] >= 0.5f) return true;
+    if (bandLevel[band] >= minimumHeight) return true;
   }
   return false;
 }
 
-void updateDisplayMode()
+// Count only new samples, excluding the overlapping half of each FFT window.
+bool audioConfirmed(uint32_t now)
+{
+  const uint32_t requiredSamples = (uint32_t)(HIGH_SAMPLE_RATE * CLOCK_EXIT_CONFIRM_MS / 1000);
+  if (!confirmedSamples || (uint32_t)(now - lastAudioFrameMs) > CLOCK_EXIT_MAX_GAP_MS)
+  {
+    audioReturnStartMs = now;
+    confirmedSamples = 0;
+  }
+  lastAudioFrameMs = now;
+  confirmedSamples += HIGH_HOP_SIZE;
+  return confirmedSamples >= requiredSamples
+    && (uint32_t)(now - audioReturnStartMs) >= CLOCK_EXIT_CONFIRM_MS;
+}
+
+void updateDisplayMode(bool evaluationValid)
 {
   if (
     !ENABLE_CLOCK_SCREEN
@@ -5010,7 +5048,7 @@ void updateDisplayMode()
       0;
 
 
-    audioReturnStartMs = 0;
+    confirmedSamples = 0;
 
 
     if (
@@ -5026,9 +5064,10 @@ void updateDisplayMode()
 
 
   if (
-    !internetTimeValid
+    !evaluationValid || !internetTimeValid
   )
   {
+    confirmedSamples = 0;
     return;
   }
 
@@ -5039,7 +5078,8 @@ void updateDisplayMode()
 
   const float signalThresholdDb = clockMode ? CLOCK_EXIT_DB : CLOCK_ENTER_DB;
   const bool signalDetected = isfinite(frameRmsDb)
-    && frameRmsDb > signalThresholdDb && spectrumHasVisibleBars();
+    && frameRmsDb > signalThresholdDb
+    && spectrumHasBarAtLeast(clockMode ? CLOCK_EXIT_MIN_HEIGHT : 0.5f);
 
 
   // ==========================================================
@@ -5050,7 +5090,7 @@ void updateDisplayMode()
     !clockMode
   )
   {
-    audioReturnStartMs = 0;
+    confirmedSamples = 0;
     // Require sustained absence of drawable audio, ignoring blank noise frames.
     if (!signalDetected)
     {
@@ -5097,16 +5137,15 @@ void updateDisplayMode()
 
     if (signalDetected)
     {
-      if (audioReturnStartMs == 0) audioReturnStartMs = now;
-      if ((uint32_t)(now - audioReturnStartMs) >= CLOCK_EXIT_CONFIRM_MS)
+      if (audioConfirmed(now))
       {
         leaveClockMode();
-        audioReturnStartMs = 0;
+        confirmedSamples = 0;
       }
     }
     else
     {
-      audioReturnStartMs = 0;
+      confirmedSamples = 0;
     }
   }
 }
@@ -5286,7 +5325,7 @@ void setup()
   );
 
   Serial.println(
-    "Spectrum + Clock + Local Weather | Firmware v6"
+    "Spectrum + Clock + Local Weather | Firmware v7"
   );
 
   Serial.println(
@@ -5558,11 +5597,11 @@ void loop()
   }
 
 
-  if (!startupAudioDelayActive)
-  {
-    calculateSpectrum();
-    if (!wifiConnecting) updateDisplayMode();
-  }
+  // setup() primes the first window. Never reuse a window after a failed read.
+  static bool freshAudio = true;
+  if (!startupAudioDelayActive && freshAudio) calculateSpectrum();
+  const bool overflow = adcOverflow.exchange(false, std::memory_order_relaxed);
+  updateDisplayMode(freshAudio && !overflow && !startupAudioDelayActive && !wifiConnecting);
 
 
   // ==========================================================
@@ -5741,9 +5780,8 @@ void loop()
   // NEXT ADC DMA BLOCK
   // ==========================================================
 
-  if (
-    !advanceAudioWindows()
-  )
+  freshAudio = advanceAudioWindows();
+  if (!freshAudio)
   {
     Serial.println(
       "ADC DMA read failed"
